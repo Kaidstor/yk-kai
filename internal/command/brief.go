@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -150,24 +151,31 @@ func runBrief(
 	}
 
 	allLinks := extractIssueMRLinks(issue)
+	if strings.TrimSpace(opts.gitlabHost) != "" && config.NormalizeHost(opts.gitlabHost) == "" {
+		return p.Fail("brief", exit.Tool, "usage", "некорректный --gitlab-host: %q", opts.gitlabHost)
+	}
 	host := config.NormalizeHost(opts.gitlabHost)
 	if host == "" {
 		host = config.NormalizeHost(cfg.GitLabHost)
 	}
 
 	var textLinks []mrLink
-	switch {
-	case host != "":
+	if host != "" {
 		textLinks = filterMRLinksByHost(allLinks, host)
-	case opts.noGitLab:
+	} else {
+		// Хост из текста задачи не принимаем автоматически: без явной настройки
+		// возвращаем все сырые ссылки и не ходим в произвольный домен.
 		textLinks = allLinks
-	case len(allLinks) > 0:
-		host = strings.ToLower(allLinks[0].Host)
-		textLinks = filterMRLinksByHost(allLinks, host)
 	}
 
 	checkboxes := extractIssueCheckboxes(issue)
-	mrs, gitlabStatus, truncated := resolveGitLabMRs(ctx, p, issueID, host, opts.noGitLab, textLinks, newGitLab)
+	mrs, gitlabStatus, truncated, err := resolveGitLabMRs(ctx, p, issueID, host, opts.noGitLab, textLinks, newGitLab)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return p.Fail("brief", exit.Timeout, youtrack.KindTimeout, "%s", err)
+		}
+		return p.Fail("brief", exit.Tool, "canceled", "%s", err)
+	}
 	repos := collectRepositories(mrs)
 	links := classifyLinks(issue.Links)
 	openItems := buildOpenItems(links, mrs, checkboxes)
@@ -198,26 +206,32 @@ func resolveGitLabMRs(
 	noGitLab bool,
 	textLinks []mrLink,
 	newGitLab gitlabFactory,
-) ([]BriefMR, string, bool) {
+) ([]BriefMR, string, bool, error) {
 	if noGitLab {
 		p.Warn("GitLab пропущен (--no-gitlab)")
-		return rawTextMRs(textLinks), "skipped", false
+		return rawTextMRs(textLinks), "skipped", false, nil
 	}
 	if host == "" {
 		p.Warn("gitlab_host не задан (config.json, YOUTRACK_GITLAB_HOST или --gitlab-host) — показаны только данные YouTrack")
-		return []BriefMR{}, "skipped", false
+		return rawTextMRs(textLinks), "skipped", false, nil
+	}
+	if ctx.Err() != nil {
+		return nil, "", false, ctx.Err()
 	}
 
 	gl, err := newGitLab(host)
 	if err != nil {
 		p.Warn("GitLab недоступен (%s) — показаны только данные YouTrack", err)
-		return rawTextMRs(textLinks), "unavailable", false
+		return rawTextMRs(textLinks), "unavailable", false, nil
 	}
 
 	searchMRs, truncated, err := gl.SearchMergeRequests(ctx, issueID)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "", false, ctx.Err()
+		}
 		p.Warn("GitLab недоступен (%s) — показаны только данные YouTrack", err)
-		return rawTextMRs(textLinks), "unavailable", false
+		return rawTextMRs(textLinks), "unavailable", false, nil
 	}
 	if truncated {
 		p.Warn("поиск MR в GitLab вернул лимит 50 — часть MR могла не попасть в сводку")
@@ -230,6 +244,9 @@ func resolveGitLabMRs(
 	}
 
 	for _, link := range textLinks {
+		if ctx.Err() != nil {
+			return nil, "", false, ctx.Err()
+		}
 		key := mrKey(link.Project, link.IID)
 		if existing, ok := byKey[key]; ok {
 			existing.FoundVia = "both"
@@ -237,6 +254,9 @@ func resolveGitLabMRs(
 		}
 		fetched, err := gl.GetMergeRequest(ctx, link.Project, link.IID)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, "", false, ctx.Err()
+			}
 			item := BriefMR{
 				Project:  link.Project,
 				IID:      link.IID,
@@ -256,21 +276,36 @@ func resolveGitLabMRs(
 
 	mrs := make([]BriefMR, 0, len(byKey))
 	for _, mr := range byKey {
+		if ctx.Err() != nil {
+			return nil, "", false, ctx.Err()
+		}
 		if mr.State == "opened" && mr.Error == "" {
 			// Гоча GitLab REST API: списочный поиск `GET /merge_requests` не
 			// отдаёт head_pipeline, поэтому для открытых MR добираем детали.
 			if mr.FoundVia != "text" && (mr.PipelineStatus == "" || mr.DetailedMergeStatus == "") {
-				if full, err := gl.GetMergeRequest(ctx, mr.Project, mr.IID); err == nil {
+				full, err := gl.GetMergeRequest(ctx, mr.Project, mr.IID)
+				if err != nil {
+					if ctx.Err() != nil {
+						return nil, "", false, ctx.Err()
+					}
+				} else {
 					mergeDetailedMR(mr, full)
 				}
 			}
 			if mr.State == "opened" {
-				count, err := gl.UnresolvedDiscussionsCount(ctx, mr.Project, mr.IID)
+				count, discTruncated, err := gl.UnresolvedDiscussionsCount(ctx, mr.Project, mr.IID)
 				if err != nil {
+					if ctx.Err() != nil {
+						return nil, "", false, ctx.Err()
+					}
 					p.Warn("не удалось получить обсуждения для %s!%d: %s", mr.Project, mr.IID, err)
 				} else {
 					c := count
 					mr.UnresolvedThreads = &c
+					if discTruncated {
+						p.Warn("обсуждения %s!%d достигли лимита страниц — число unresolved_threads может быть неполным",
+							mr.Project, mr.IID)
+					}
 				}
 			}
 		}
@@ -278,7 +313,7 @@ func resolveGitLabMRs(
 	}
 
 	sortBriefMRs(mrs)
-	return mrs, "ok", truncated
+	return mrs, "ok", truncated, nil
 }
 
 func mergeDetailedMR(dst *BriefMR, full gitlab.MergeRequest) {
@@ -388,7 +423,7 @@ func collectRepositories(mrs []BriefMR) []string {
 	return repos
 }
 
-var mrLinkRe = regexp.MustCompile(`(?i)(https?)://([a-z0-9._-]+(?::\d+)?)/([a-z0-9_.-]+(?:/[a-z0-9_.-]+)+)/-/merge_requests/(\d+)`)
+var mrLinkRe = regexp.MustCompile(`(?i)(https?)://([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d+)?)/([a-z0-9_.-]+(?:/[a-z0-9_.-]+)+)/-/merge_requests/(\d+)`)
 
 func extractIssueMRLinks(issue *youtrack.Issue) []mrLink {
 	seen := map[string]struct{}{}
@@ -420,13 +455,19 @@ func parseMRLinks(text string) []mrLink {
 	out := make([]mrLink, 0, len(matches))
 	for _, m := range matches {
 		scheme := strings.ToLower(m[1])
-		host := m[2]
+		host := config.NormalizeHost(m[2])
+		if host == "" {
+			continue
+		}
 		project := strings.Trim(m[3], "/")
+		if !isSafeProjectPath(project) {
+			continue
+		}
 		iid, err := strconv.Atoi(m[4])
 		if err != nil || iid <= 0 {
 			continue
 		}
-		key := strings.ToLower(host) + "/" + mrKey(project, iid)
+		key := host + "/" + mrKey(project, iid)
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -439,6 +480,19 @@ func parseMRLinks(text string) []mrLink {
 		})
 	}
 	return out
+}
+
+func isSafeProjectPath(project string) bool {
+	parts := strings.Split(project, "/")
+	if len(parts) < 2 {
+		return false
+	}
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func filterMRLinksByHost(links []mrLink, host string) []mrLink {

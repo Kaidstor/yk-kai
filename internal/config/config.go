@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -187,22 +188,78 @@ func applyEnv(cfg *Config) {
 	}
 }
 
-// NormalizeHost приводит хост GitLab к голому hostname (без схемы и пути),
-// который принимает `glab api --hostname`.
+// NormalizeHost приводит хост GitLab к валидному host[:port] в нижнем регистре
+// (без схемы, пути, query/fragment и userinfo), который безопасно передавать в
+// `glab api --hostname=<host>`. Для невалидного значения возвращает "".
 func NormalizeHost(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
 	if strings.Contains(s, "://") {
-		if u, err := url.Parse(s); err == nil && u.Host != "" {
-			return u.Host
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" || u.User != nil {
+			return ""
+		}
+		s = u.Host
+	} else {
+		if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+			s = s[:idx]
 		}
 	}
-	if i := strings.IndexByte(s, '/'); i >= 0 {
-		s = s[:i]
+	s = strings.ToLower(strings.TrimSpace(s))
+	if !isValidHostPort(s) {
+		return ""
 	}
-	return strings.TrimRight(s, "/")
+	return s
+}
+
+func isValidHostPort(s string) bool {
+	if s == "" || strings.ContainsAny(s, " \t\r\n@") {
+		return false
+	}
+	host := s
+	if idx := strings.IndexByte(s, ':'); idx >= 0 {
+		if strings.IndexByte(s[idx+1:], ':') >= 0 {
+			return false
+		}
+		host = s[:idx]
+		portStr := s[idx+1:]
+		if portStr == "" {
+			return false
+		}
+		for i := 0; i < len(portStr); i++ {
+			if portStr[i] < '0' || portStr[i] > '9' {
+				return false
+			}
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return false
+		}
+	}
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	if !isASCIIAlnum(host[0]) || !isASCIIAlnum(host[len(host)-1]) {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || !isASCIIAlnum(label[0]) || !isASCIIAlnum(label[len(label)-1]) {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !isASCIIAlnum(c) && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isASCIIAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 }
 
 func fromSec(ref string) (string, error) {

@@ -98,31 +98,71 @@ func TestSearchMergeRequestsFiltersAndTracksTruncated(t *testing.T) {
 	}
 }
 
-func TestUnresolvedDiscussionsCount(t *testing.T) {
-	payload := `[
-		{"notes": [
+func TestUnresolvedDiscussionsCountThreadsAndPagination(t *testing.T) {
+	// Страница 1: 100 тредов (1-й тред с ДВУМЯ нерешёнными репликами должен
+	// считаться как 1 тред, остальные 99 — решённые или нерезолвабельные).
+	page1 := make([]map[string]any, 0, discussionsPageLimit)
+	page1 = append(page1, map[string]any{
+		"notes": []map[string]any{
 			{"resolvable": true, "resolved": false},
-			{"resolvable": true, "resolved": true},
-			{"resolvable": false, "resolved": false}
-		]},
-		{"notes": [
-			{"resolvable": true, "resolved": false}
-		]}
-	]`
-	var gotPath string
+			{"resolvable": true, "resolved": false},
+			{"resolvable": false, "resolved": false},
+		},
+	})
+	for len(page1) < discussionsPageLimit {
+		page1 = append(page1, map[string]any{
+			"notes": []map[string]any{
+				{"resolvable": true, "resolved": true},
+			},
+		})
+	}
+	page2 := []map[string]any{
+		{
+			"notes": []map[string]any{
+				{"resolvable": true, "resolved": false},
+			},
+		},
+	}
+
+	raw1, err := json.Marshal(page1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := json.Marshal(page2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var paths []string
 	c := NewWithRunner("gitlab.example.com", func(_ context.Context, path string) ([]byte, error) {
-		gotPath = path
-		return []byte(payload), nil
+		paths = append(paths, path)
+		switch path {
+		case "projects/group%2Fsub%2Frepo/merge_requests/15/discussions?per_page=100&page=1":
+			return raw1, nil
+		case "projects/group%2Fsub%2Frepo/merge_requests/15/discussions?per_page=100&page=2":
+			return raw2, nil
+		default:
+			return nil, fmt.Errorf("неожиданный путь: %s", path)
+		}
 	})
 
-	n, err := c.UnresolvedDiscussionsCount(context.Background(), "group/sub/repo", 15)
+	n, truncated, err := c.UnresolvedDiscussionsCount(context.Background(), "group/sub/repo", 15)
 	if err != nil {
 		t.Fatalf("неожиданная ошибка: %v", err)
 	}
-	if want := "projects/group%2Fsub%2Frepo/merge_requests/15/discussions?per_page=100"; gotPath != want {
-		t.Fatalf("путь запроса = %q, ждали %q", gotPath, want)
+	if truncated {
+		t.Fatal("на 2-й неполной странице truncated обязан быть false")
+	}
+	if len(paths) != 2 {
+		t.Fatalf("ожидали 2 страницы запросов, получили %d: %v", len(paths), paths)
 	}
 	if n != 2 {
-		t.Fatalf("ожидали 2 нерешённые ноты, получили %d", n)
+		t.Fatalf("ожидали 2 нерешённых треда (1 на стр.1 + 1 на стр.2), получили %d", n)
+	}
+}
+
+func TestNewRejectsInvalidHost(t *testing.T) {
+	if _, err := New("--hostname=evil.example.com"); err == nil {
+		t.Fatal("некорректный хост с ведущим дефисом обязан отвергаться")
 	}
 }

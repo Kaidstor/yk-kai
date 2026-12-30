@@ -177,3 +177,35 @@ func TestGitLabHostPrecedence(t *testing.T) {
 		t.Fatalf("GITLAB_HOST fallback не сработал: %q", cfg.GitLabHost)
 	}
 }
+
+func TestNormalizeHostValidation(t *testing.T) {
+	valid := map[string]string{
+		"GitLab.Example.Com":                    "gitlab.example.com",
+		"https://GitLab.Example.Com:8443/a?b#c": "gitlab.example.com:8443",
+		"gitlab.example.com?foo=1#bar":          "gitlab.example.com",
+	}
+	for in, want := range valid {
+		if got := NormalizeHost(in); got != want {
+			t.Errorf("NormalizeHost(%q) = %q, ждали %q", in, got, want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"--hostname=evil.example.com",
+		"-gitlab.example.com",
+		".gitlab.example.com",
+		"gitlab.example.com.",
+		"gitlab..example.com",
+		"user@gitlab.example.com",
+		"https://user@gitlab.example.com",
+		"gitlab.example.com:0",
+		"gitlab.example.com:70000",
+		"gitlab example.com",
+	}
+	for _, in := range invalid {
+		if got := NormalizeHost(in); got != "" {
+			t.Errorf("NormalizeHost(%q) = %q, ждали пустую строку", in, got)
+		}
+	}
+}

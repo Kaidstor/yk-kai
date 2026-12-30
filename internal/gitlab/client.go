@@ -15,9 +15,17 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"time"
+
+	"github.com/Kaidstor/yk-kai/internal/config"
 )
 
-const searchPageLimit = 50
+const (
+	searchPageLimit      = 50
+	discussionsPageLimit = 100
+	maxDiscussionPages   = 10
+	glabRequestTimeout   = 20 * time.Second
+)
 
 // glabCandidates — у агента PATH бывает урезан, и exec.LookPath не находит glab.
 var glabCandidates = []string{
@@ -30,7 +38,7 @@ var glabCandidates = []string{
 type API interface {
 	SearchMergeRequests(ctx context.Context, issueID string) ([]MergeRequest, bool, error)
 	GetMergeRequest(ctx context.Context, projectPath string, iid int) (MergeRequest, error)
-	UnresolvedDiscussionsCount(ctx context.Context, projectPath string, iid int) (int, error)
+	UnresolvedDiscussionsCount(ctx context.Context, projectPath string, iid int) (int, bool, error)
 }
 
 // Runner выполняет GET-запрос к GitLab REST API (путь без ведущего слэша и
@@ -53,31 +61,31 @@ type MergeRequest struct {
 	WebURL              string
 }
 
-// Client ходит в GitLab через `glab api --hostname <host> <path>`.
+// Client ходит в GitLab через `glab api --method GET --hostname=<host> -- <path>`.
 type Client struct {
 	host string
 	run  Runner
 }
 
-// New ищет бинарь glab и создаёт read-only клиент для указанного хоста.
+// New валидирует хост, ищет бинарь glab и создаёт read-only клиент.
 func New(host string) (*Client, error) {
-	host = strings.TrimSpace(host)
-	if host == "" {
-		return nil, errors.New("не задан хост GitLab")
+	clean := config.NormalizeHost(host)
+	if clean == "" {
+		return nil, fmt.Errorf("некорректный хост GitLab: %q", host)
 	}
 	bin, err := findGlab()
 	if err != nil {
 		return nil, err
 	}
 	return &Client{
-		host: host,
-		run:  execRunner(bin, host),
+		host: clean,
+		run:  execRunner(bin, clean),
 	}, nil
 }
 
 // NewWithRunner создаёт клиент поверх пользовательского Runner (для тестов).
 func NewWithRunner(host string, run Runner) *Client {
-	return &Client{host: strings.TrimSpace(host), run: run}
+	return &Client{host: config.NormalizeHost(host), run: run}
 }
 
 func findGlab() (string, error) {
@@ -94,7 +102,13 @@ func findGlab() (string, error) {
 
 func execRunner(bin, host string) Runner {
 	return func(ctx context.Context, path string) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, bin, "api", "--hostname", host, path)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		callCtx, cancel := context.WithTimeout(ctx, glabRequestTimeout)
+		defer cancel()
+
+		cmd := exec.CommandContext(callCtx, bin, "api", "--method", "GET", "--hostname="+host, "--", path)
 		// Гоча: без HOME glab не находит конфиг авторизации и системное
 		// хранилище сертификатов.
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
@@ -110,6 +124,9 @@ func execRunner(bin, host string) Runner {
 		if err := cmd.Run(); err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
+			}
+			if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+				return nil, fmt.Errorf("glab api: таймаут %s", glabRequestTimeout)
 			}
 			code := -1
 			if cmd.ProcessState != nil {
@@ -241,30 +258,46 @@ func (c *Client) GetMergeRequest(ctx context.Context, projectPath string, iid in
 	return raw.toMergeRequest(projectPath), nil
 }
 
-// UnresolvedDiscussionsCount считает нерешённые ноты (resolvable && !resolved)
-// в обсуждениях MR. Вызывается только для открытых MR.
-func (c *Client) UnresolvedDiscussionsCount(ctx context.Context, projectPath string, iid int) (int, error) {
-	path := fmt.Sprintf("projects/%s/merge_requests/%d/discussions?per_page=100",
-		url.PathEscape(projectPath), iid)
-	var discussions []struct {
+// UnresolvedDiscussionsCount считает нерешённые треды (discussion, где есть
+// хотя бы одна нота с resolvable && !resolved), обходя страницы до потолка
+// maxDiscussionPages. Возвращает (count, truncated, err).
+func (c *Client) UnresolvedDiscussionsCount(ctx context.Context, projectPath string, iid int) (int, bool, error) {
+	type discussion struct {
 		Notes []struct {
 			Resolvable bool `json:"resolvable"`
 			Resolved   bool `json:"resolved"`
 		} `json:"notes"`
 	}
-	if err := c.get(ctx, path, &discussions); err != nil {
-		return 0, err
-	}
 
 	count := 0
-	for _, d := range discussions {
-		for _, n := range d.Notes {
-			if n.Resolvable && !n.Resolved {
-				count++
+	truncated := false
+	escaped := url.PathEscape(projectPath)
+	for page := 1; page <= maxDiscussionPages; page++ {
+		if ctx.Err() != nil {
+			return 0, false, ctx.Err()
+		}
+		path := fmt.Sprintf("projects/%s/merge_requests/%d/discussions?per_page=%d&page=%d",
+			escaped, iid, discussionsPageLimit, page)
+		var batch []discussion
+		if err := c.get(ctx, path, &batch); err != nil {
+			return 0, false, err
+		}
+		for _, d := range batch {
+			for _, n := range d.Notes {
+				if n.Resolvable && !n.Resolved {
+					count++
+					break
+				}
 			}
 		}
+		if len(batch) < discussionsPageLimit {
+			break
+		}
+		if page == maxDiscussionPages {
+			truncated = true
+		}
 	}
-	return count, nil
+	return count, truncated, nil
 }
 
 // MatchIssueID проверяет вхождение идентификатора задачи в текст с учётом

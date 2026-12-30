@@ -33,14 +33,22 @@ type stubGitLab struct {
 	getErrs         map[string]error
 	unresolved      map[string]int
 	discussionsCall []string
+	getCalls        []string
 }
 
-func (s *stubGitLab) SearchMergeRequests(_ context.Context, _ string) ([]gitlab.MergeRequest, bool, error) {
+func (s *stubGitLab) SearchMergeRequests(ctx context.Context, _ string) ([]gitlab.MergeRequest, bool, error) {
+	if ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
 	return s.searchMRs, s.searchTruncated, s.searchErr
 }
 
-func (s *stubGitLab) GetMergeRequest(_ context.Context, project string, iid int) (gitlab.MergeRequest, error) {
+func (s *stubGitLab) GetMergeRequest(ctx context.Context, project string, iid int) (gitlab.MergeRequest, error) {
+	if ctx.Err() != nil {
+		return gitlab.MergeRequest{}, ctx.Err()
+	}
 	key := mrKey(project, iid)
+	s.getCalls = append(s.getCalls, key)
 	if err, ok := s.getErrs[key]; ok {
 		return gitlab.MergeRequest{}, err
 	}
@@ -50,10 +58,13 @@ func (s *stubGitLab) GetMergeRequest(_ context.Context, project string, iid int)
 	return gitlab.MergeRequest{}, fmt.Errorf("404 Not Found: %s", key)
 }
 
-func (s *stubGitLab) UnresolvedDiscussionsCount(_ context.Context, project string, iid int) (int, error) {
+func (s *stubGitLab) UnresolvedDiscussionsCount(ctx context.Context, project string, iid int) (int, bool, error) {
+	if ctx.Err() != nil {
+		return 0, false, ctx.Err()
+	}
 	key := mrKey(project, iid)
 	s.discussionsCall = append(s.discussionsCall, key)
-	return s.unresolved[key], nil
+	return s.unresolved[key], false, nil
 }
 
 func ytField(name, val string) youtrack.CustomField {
@@ -67,6 +78,8 @@ func TestParseMRLinksAndDeduplication(t *testing.T) {
 См. [основной MR](https://gitlab.example.com/group/svc/-/merge_requests/12/diffs#note_1)
 и дубль https://gitlab.example.com/Group/Svc/-/merge_requests/12?tab=changes.
 Ещё чужой хост: https://other.example.com/team/app/-/merge_requests/99.
+Невалидные ссылки: https://-bad.example.com/group/svc/-/merge_requests/1
+и https://gitlab.example.com/group/../secret/-/merge_requests/2.
 `,
 		Comments: []youtrack.Comment{
 			{Text: "Вложенный проект: https://gitlab.example.com/group/sub/api/-/merge_requests/7"},
@@ -76,7 +89,7 @@ func TestParseMRLinksAndDeduplication(t *testing.T) {
 
 	all := extractIssueMRLinks(issue)
 	if len(all) != 3 {
-		t.Fatalf("ожидали 3 уникальные ссылки, получили %d: %+v", len(all), all)
+		t.Fatalf("ожидали 3 уникальные валидные ссылки, получили %d: %+v", len(all), all)
 	}
 	if all[0].WebURL != "https://gitlab.example.com/group/svc/-/merge_requests/12" {
 		t.Fatalf("канонический URL с обрезкой /diffs и #note: %q", all[0].WebURL)
@@ -174,9 +187,20 @@ func TestRunBriefAssemblesOpenItemsAndMergesGitLab(t *testing.T) {
 		},
 	}
 
+	// В списочном ответе GitLab `head_pipeline` пустой — команда должна
+	// добрать детали открытого MR через GetMergeRequest (mergeDetailedMR).
 	gl := &stubGitLab{
 		searchMRs: []gitlab.MergeRequest{
 			{
+				Project: "group/svc",
+				IID:     12,
+				Title:   "PROJ-42: cache",
+				State:   "opened",
+				WebURL:  "https://gitlab.example.com/group/svc/-/merge_requests/12",
+			},
+		},
+		getMRs: map[string]gitlab.MergeRequest{
+			"group/svc!12": {
 				Project:             "group/svc",
 				IID:                 12,
 				Title:               "PROJ-42: cache",
@@ -187,8 +211,6 @@ func TestRunBriefAssemblesOpenItemsAndMergesGitLab(t *testing.T) {
 				DetailedMergeStatus: "draft_status",
 				WebURL:              "https://gitlab.example.com/group/svc/-/merge_requests/12",
 			},
-		},
-		getMRs: map[string]gitlab.MergeRequest{
 			"group/ui!5": {
 				Project: "group/ui",
 				IID:     5,
@@ -235,13 +257,15 @@ func TestRunBriefAssemblesOpenItemsAndMergesGitLab(t *testing.T) {
 		t.Fatalf("discussions вызывались не только для открытых MR: %v", gl.discussionsCall)
 	}
 
-	// Проверяем дедупликацию found_via=both и обработку 403 по отдельному MR.
+	// Проверяем дедупликацию found_via=both, добор деталей (mergeDetailedMR)
+	// и обработку 403 по отдельному MR.
 	byRef := map[string]BriefMR{}
 	for _, mr := range env.Data.MergeRequests {
 		byRef[fmt.Sprintf("%s!%d", mr.Project, mr.IID)] = mr
 	}
-	if byRef["group/svc!12"].FoundVia != "both" {
-		t.Fatalf("ожидали found_via=both для group/svc!12: %+v", byRef["group/svc!12"])
+	svc := byRef["group/svc!12"]
+	if svc.FoundVia != "both" || svc.PipelineStatus != "failed" || !svc.Draft || !svc.HasConflicts {
+		t.Fatalf("ожидали found_via=both и добранные поля для group/svc!12: %+v", svc)
 	}
 	if byRef["group/secret!9"].Error != "403 Forbidden" {
 		t.Fatalf("ошибка по отдельному MR должна фиксироваться в mr.error: %+v", byRef["group/secret!9"])
@@ -272,63 +296,70 @@ func TestRunBriefAssemblesOpenItemsAndMergesGitLab(t *testing.T) {
 	}
 }
 
-func TestRunBriefGracefulDegradationWhenGitLabUnavailable(t *testing.T) {
+func TestRunBriefDegradationAndContextCancellation(t *testing.T) {
 	issue := &youtrack.Issue{
 		ID:          "2-200",
 		IDReadable:  "PROJ-77",
-		Summary:     "Задача с MR при недоступном glab",
+		Summary:     "Задача с MR при деградации GitLab",
 		Description: "MR: https://gitlab.example.com/group/svc/-/merge_requests/3\n- [ ] сделать шаг",
 		Fields:      []youtrack.CustomField{ytField("State", "To Do")},
 	}
 
+	type envelope struct {
+		Exit    int       `json:"exit"`
+		Warning []string  `json:"warning"`
+		Data    BriefData `json:"data"`
+	}
+
+	// 1. Без gitlab_host в конфиге/флаге НЕ ходим по хосту из текста задачи:
+	// возвращаем skipped, сырые ссылки, warning и код 0.
 	var out bytes.Buffer
 	p := &output.Printer{Out: &out, Err: &bytes.Buffer{}}
-	// gitlab_host не задан в конфиге — должен взяться из ссылки в описании,
-	// после чего отказ создания glab не должен ронять команду.
-	cfg := config.Config{Host: "https://example.youtrack.cloud", Project: "PROJ"}
+	cfgNoHost := config.Config{Host: "https://example.youtrack.cloud", Project: "PROJ"}
+	called := false
+	code := runBrief(context.Background(), p, "PROJ-77", cfgNoHost, stubIssueGetter{issue: issue}, briefOptions{},
+		func(_ string) (gitlab.API, error) {
+			called = true
+			return nil, errors.New("не должно вызываться без gitlab_host")
+		})
+	if code != exit.OK || called {
+		t.Fatalf("без gitlab_host: code=%d called=%v", code, called)
+	}
+	var env envelope
+	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+		t.Fatalf("не разобрать JSON: %v\n%s", err, out.String())
+	}
+	if env.Data.IDReadable != "PROJ-77" || env.Data.Sources.GitLab != "skipped" || len(env.Warning) == 0 {
+		t.Fatalf("без gitlab_host: id=%q sources=%+v warning=%v", env.Data.IDReadable, env.Data.Sources, env.Warning)
+	}
+	if len(env.Data.MergeRequests) != 1 || env.Data.MergeRequests[0].FoundVia != "text" {
+		t.Fatalf("сырая ссылка из текста должна сохраниться: %+v", env.Data.MergeRequests)
+	}
 
-	var requestedHost string
-	code := runBrief(context.Background(), p, "PROJ-77", cfg, stubIssueGetter{issue: issue}, briefOptions{},
-		func(host string) (gitlab.API, error) {
-			requestedHost = host
+	// 2. При заданном gitlab_host и отказе glab — unavailable, warning, код 0.
+	out.Reset()
+	p = &output.Printer{Out: &out, Err: &bytes.Buffer{}}
+	cfgWithHost := config.Config{Host: "https://example.youtrack.cloud", Project: "PROJ", GitLabHost: "gitlab.example.com"}
+	code = runBrief(context.Background(), p, "PROJ-77", cfgWithHost, stubIssueGetter{issue: issue}, briefOptions{},
+		func(_ string) (gitlab.API, error) {
 			return nil, errors.New("glab не найден в PATH")
 		})
 	if code != exit.OK {
 		t.Fatalf("при отказе glab код выхода обязан быть 0, получили %d", code)
 	}
-	if requestedHost != "gitlab.example.com" {
-		t.Fatalf("хост из ссылки не подставился: %q", requestedHost)
-	}
-
-	var env struct {
-		Exit    int       `json:"exit"`
-		Warning []string  `json:"warning"`
-		Data    BriefData `json:"data"`
-	}
+	env = envelope{}
 	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
-		t.Fatalf("не разобрать JSON: %v\n%s", err, out.String())
+		t.Fatalf("не разобрать JSON: %v", err)
 	}
-	if env.Data.IDReadable != "PROJ-77" {
-		t.Fatalf("idReadable потерян: %q", env.Data.IDReadable)
-	}
-	if env.Data.Sources.GitLab != "unavailable" {
-		t.Fatalf("sources.gitlab = %q, ждали unavailable", env.Data.Sources.GitLab)
-	}
-	if len(env.Warning) == 0 {
-		t.Fatal("при недоступности GitLab обязательно нужно предупреждение в warning")
-	}
-	if len(env.Data.MergeRequests) != 1 || env.Data.MergeRequests[0].FoundVia != "text" {
-		t.Fatalf("сырая ссылка из текста должна сохраниться: %+v", env.Data.MergeRequests)
-	}
-	if len(env.Data.OpenItems) != 1 || env.Data.OpenItems[0].Kind != "checkbox" {
-		t.Fatalf("открытый чекбокс из YouTrack должен сохраниться: %+v", env.Data.OpenItems)
+	if env.Data.Sources.GitLab != "unavailable" || len(env.Warning) == 0 || len(env.Data.OpenItems) != 1 {
+		t.Fatalf("при отказе glab: sources=%+v warning=%v openItems=%+v", env.Data.Sources, env.Warning, env.Data.OpenItems)
 	}
 
-	// С --no-gitlab фабрика GitLab не вызывается, статус skipped, код 0.
+	// 3. С --no-gitlab фабрика GitLab не вызывается, статус skipped, код 0.
 	out.Reset()
-	pSkip := &output.Printer{Out: &out, Err: &bytes.Buffer{}}
-	called := false
-	code = runBrief(context.Background(), pSkip, "PROJ-77", cfg, stubIssueGetter{issue: issue},
+	p = &output.Printer{Out: &out, Err: &bytes.Buffer{}}
+	called = false
+	code = runBrief(context.Background(), p, "PROJ-77", cfgWithHost, stubIssueGetter{issue: issue},
 		briefOptions{noGitLab: true},
 		func(_ string) (gitlab.API, error) {
 			called = true
@@ -337,11 +368,16 @@ func TestRunBriefGracefulDegradationWhenGitLabUnavailable(t *testing.T) {
 	if code != exit.OK || called {
 		t.Fatalf("--no-gitlab: code=%d called=%v", code, called)
 	}
-	env.Warning = nil
-	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
-		t.Fatalf("не разобрать JSON (--no-gitlab): %v", err)
-	}
-	if env.Data.Sources.GitLab != "skipped" || len(env.Warning) == 0 {
-		t.Fatalf("--no-gitlab: sources=%+v warning=%v", env.Data.Sources, env.Warning)
+
+	// 4. Отмена родительского контекста (SIGINT/SIGTERM) НЕ должна маскироваться
+	// под exit.OK / мягкую деградацию.
+	out.Reset()
+	p = &output.Printer{Out: &out, Err: &bytes.Buffer{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	code = runBrief(ctx, p, "PROJ-77", cfgWithHost, stubIssueGetter{issue: issue}, briefOptions{},
+		func(_ string) (gitlab.API, error) { return &stubGitLab{}, nil })
+	if code == exit.OK {
+		t.Fatalf("при отменённом контексте brief не должен возвращать exit.OK: %s", out.String())
 	}
 }

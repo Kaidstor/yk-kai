@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,6 +37,9 @@ type Config struct {
 	SprintID string `json:"sprint_id"`
 	// TokenRef — ссылка на секрет в sec, вида "<проект>/<KEY>"
 	TokenRef string `json:"token_ref"`
+	// GitLabHost — опциональный хост GitLab (например gitlab.example.com) для
+	// подгрузки MR в команде brief; без него CLI работает только с YouTrack.
+	GitLabHost string `json:"gitlab_host,omitempty"`
 
 	// Path — откуда прочитан файл; пустой, если настройки только из окружения.
 	Path string `json:"-"`
@@ -75,6 +79,7 @@ func Load() (Config, error) {
 	}
 
 	cfg.Host = strings.TrimRight(cfg.Host, "/")
+	cfg.GitLabHost = NormalizeHost(cfg.GitLabHost)
 	return cfg, nil
 }
 
@@ -169,11 +174,35 @@ func applyEnv(cfg *Config) {
 		{"YOUTRACK_AGILE_ID", &cfg.AgileID},
 		{"YOUTRACK_SPRINT_ID", &cfg.SprintID},
 		{"YOUTRACK_TOKEN_REF", &cfg.TokenRef},
+		{"YOUTRACK_GITLAB_HOST", &cfg.GitLabHost},
 	} {
 		if v := strings.TrimSpace(os.Getenv(pair.env)); v != "" {
 			*pair.target = v
 		}
 	}
+	if cfg.GitLabHost == "" {
+		if v := strings.TrimSpace(os.Getenv("GITLAB_HOST")); v != "" {
+			cfg.GitLabHost = v
+		}
+	}
+}
+
+// NormalizeHost приводит хост GitLab к голому hostname (без схемы и пути),
+// который принимает `glab api --hostname`.
+func NormalizeHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Host != "" {
+			return u.Host
+		}
+	}
+	if i := strings.IndexByte(s, '/'); i >= 0 {
+		s = s[:i]
+	}
+	return strings.TrimRight(s, "/")
 }
 
 func fromSec(ref string) (string, error) {

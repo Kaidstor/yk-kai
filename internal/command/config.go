@@ -42,7 +42,7 @@ func cmdConfig(p *output.Printer, args []string) int {
 		p.Warn("настройки не заполнены: yk-kai config init")
 	}
 
-	return p.Result("config", exit.OK, map[string]any{
+	data := map[string]any{
 		"path":      path,
 		"host":      cfg.Host,
 		"project":   cfg.Project,
@@ -51,13 +51,21 @@ func cmdConfig(p *output.Printer, args []string) int {
 		"sprint_id": cfg.SprintID,
 		"token_ref": cfg.TokenRef,
 		"board":     cfg.BoardConfigured(),
-	}, func(w io.Writer) {
+	}
+	if cfg.GitLabHost != "" {
+		data["gitlab_host"] = cfg.GitLabHost
+	}
+
+	return p.Result("config", exit.OK, data, func(w io.Writer) {
 		fmt.Fprintf(w, "файл:      %s\n", path)
 		fmt.Fprintf(w, "host:      %s\n", cfg.Host)
 		fmt.Fprintf(w, "project:   %s\n", cfg.Project)
 		fmt.Fprintf(w, "assignee:  %s\n", cfg.Assignee)
 		fmt.Fprintf(w, "доска:     %s\n", boardLabel(cfg))
 		fmt.Fprintf(w, "token_ref: %s\n", cfg.TokenRef)
+		if cfg.GitLabHost != "" {
+			fmt.Fprintf(w, "gitlab_host: %s\n", cfg.GitLabHost)
+		}
 	})
 }
 

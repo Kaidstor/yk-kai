@@ -33,6 +33,7 @@ const usage = `yk-kai — задачи YouTrack из терминала и из 
 Задачи:
   create <summary>              создать задачу и прицепить к доске
   get <ISSUE> [--full]          показать задачу; --full — описание, связи, комментарии (алиасы: show, view)
+  brief <ISSUE> [флаги]         сводка задачи: поля, связи, MR из GitLab, чекбоксы (алиас: summary)
   set <ISSUE> [флаги]           сменить поля задачи (алиасы: update, edit)
   state <ISSUE> <состояние>     сокращение для set --state
   comment <ISSUE> [текст]       комментарий; без текста читается stdin
@@ -61,13 +62,17 @@ const usage = `yk-kai — задачи YouTrack из терминала и из 
 
 Флаги set: --type, --priority, --state, --assignee, --summary, --desc, --desc-file
 
+Флаги brief:
+  --no-gitlab                   не обращаться к GitLab
+  --gitlab-host <host>          переопределить хост GitLab
+
 Значения полей понимаются и по-русски («Ошибка», «Обычная»): в интерфейсе они
 показаны так, а API принимает только английские.
 
 Настройки — файл ` + "`config.json`" + ` (путь: yk-kai config), поверх него переменные
 YOUTRACK_HOST, YOUTRACK_PROJECT, YOUTRACK_ASSIGNEE, YOUTRACK_AGILE_ID,
-YOUTRACK_SPRINT_ID, YOUTRACK_TOKEN_REF. Токен — $YOUTRACK_TOKEN или sec по
-token_ref.
+YOUTRACK_SPRINT_ID, YOUTRACK_TOKEN_REF, YOUTRACK_GITLAB_HOST (fallback GITLAB_HOST).
+Токен — $YOUTRACK_TOKEN или sec по token_ref.
 
 Общие флаги:
   --human                       вывод для человека вместо JSON
@@ -79,16 +84,17 @@ token_ref.
   1 YouTrack не применил        3 не найдено`
 
 var commandAliases = map[string]string{
-	"show":   "get",
-	"view":   "get",
-	"update": "set",
-	"edit":   "set",
-	"list":   "search",
-	"ls":     "search",
+	"show":    "get",
+	"view":    "get",
+	"summary": "brief",
+	"update":  "set",
+	"edit":    "set",
+	"list":    "search",
+	"ls":      "search",
 }
 
 var knownCommands = map[string]bool{
-	"create": true, "get": true, "set": true, "state": true,
+	"create": true, "get": true, "brief": true, "set": true, "state": true,
 	"comment": true, "search": true, "link": true, "unlink": true,
 	"config": true, "doctor": true, "version": true, "--version": true,
 }
@@ -148,6 +154,8 @@ func Run(args []string) int {
 		return cmdCreate(ctx, p, rest)
 	case "get":
 		return cmdGet(ctx, p, rest)
+	case "brief":
+		return cmdBrief(ctx, p, rest)
 	case "set":
 		return cmdSet(ctx, p, rest)
 	case "state":

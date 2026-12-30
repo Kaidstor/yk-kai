@@ -95,12 +95,19 @@ id задач подставлять их, а не `PROJ` и `alice` из при
   что связь появилась.
 - **Стороны связи различаются по направлению**: у Subtask это `parent for`
   против `subtask of`. `get --full` печатает сторону этой задачи.
+- **`brief` собирает сводку по задаче целиком**: поля и связи YouTrack,
+  незакрытые чекбоксы `- [ ]` из описания/комментариев и связанные MR из GitLab
+  через `glab` (по `gitlab_host` из конфига, `YOUTRACK_GITLAB_HOST`, fallback
+  `GITLAB_HOST` или `--gitlab-host`). Если `glab` недоступен или хост не задан,
+  команда возвращает код `0`, данные YouTrack, сырые ссылки на MR и пояснение в
+  `warning`.
 
 ## Команды и флаги
 
 ```bash
 yk-kai create "Summary" [--type Bug] [--priority Major] [--assignee alice] [--state "To Do"] [--desc-file f.md] [--no-board]
 yk-kai get PROJ-123 [--full]                      # алиасы: show, view (и префикс issue/issues)
+yk-kai brief PROJ-123 [--no-gitlab] [--gitlab-host gitlab.example.com]  # алиас: summary; сводка YouTrack + MR из GitLab + openItems
 yk-kai set PROJ-123 --state Review --assignee alice  # алиасы: update, edit; флаги: --type --priority --state --assignee --summary --desc --desc-file
 yk-kai state PROJ-123 "In Progress"               # сокращение для set --state
 yk-kai comment PROJ-123 [--file msg.md | "текст"] # без аргумента читает stdin

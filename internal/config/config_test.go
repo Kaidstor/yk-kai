@@ -141,3 +141,39 @@ func TestPathPrefersDotConfig(t *testing.T) {
 		t.Fatalf("XDG_CONFIG_HOME не учтён: %q", got)
 	}
 }
+
+func TestGitLabHostPrecedence(t *testing.T) {
+	// Приоритет: YOUTRACK_GITLAB_HOST > config.json > GITLAB_HOST (fallback).
+	writeConfig(t, `{"host":"https://example.youtrack.cloud","project":"PROJ","gitlab_host":"https://from-file.example.com/"}`)
+	t.Setenv("YOUTRACK_GITLAB_HOST", "")
+	t.Setenv("GITLAB_HOST", "fallback.example.com")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("неожиданная ошибка: %v", err)
+	}
+	if cfg.GitLabHost != "from-file.example.com" {
+		t.Fatalf("GITLAB_HOST не должен перебивать файл, а схема должна отрезаться: %q", cfg.GitLabHost)
+	}
+
+	t.Setenv("YOUTRACK_GITLAB_HOST", "https://from-env.example.com/")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("неожиданная ошибка: %v", err)
+	}
+	if cfg.GitLabHost != "from-env.example.com" {
+		t.Fatalf("YOUTRACK_GITLAB_HOST не перебил файл: %q", cfg.GitLabHost)
+	}
+
+	// Без поля в файле и без YOUTRACK_GITLAB_HOST срабатывает fallback GITLAB_HOST.
+	writeConfig(t, `{"host":"https://example.youtrack.cloud","project":"PROJ"}`)
+	t.Setenv("YOUTRACK_GITLAB_HOST", "")
+	t.Setenv("GITLAB_HOST", "https://fallback.example.com/")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("неожиданная ошибка: %v", err)
+	}
+	if cfg.GitLabHost != "fallback.example.com" {
+		t.Fatalf("GITLAB_HOST fallback не сработал: %q", cfg.GitLabHost)
+	}
+}
